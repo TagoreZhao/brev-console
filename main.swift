@@ -454,6 +454,33 @@ enum Demo {
             ]
         }
     }
+
+    static func listing(_ path: String) -> RemoteListing {
+        let home = "/home/ubuntu"
+        let now = Date()
+        func f(_ name: String, _ size: Int64, _ hours: Double, dir: Bool = false) -> RemoteFile {
+            RemoteFile(name: name, isDir: dir, isLink: false, size: size, modified: now.addingTimeInterval(-hours * 3600))
+        }
+        let dir = path.isEmpty || path == "~" ? home : path.hasPrefix("~/") ? home + path.dropFirst(1) : path
+        let files = dir == home
+            ? [f("checkpoints", 4096, 1, dir: true), f("eval-harness", 4096, 30, dir: true), f("datasets", 4096, 200, dir: true), f(".cache", 4096, 2, dir: true),
+               f("results.jsonl", 48_210_433, 0.4), f("run.log", 1_204_118, 0.1), f("train.py", 18_204, 26), f("config.yaml", 1_933, 26), f(".bashrc", 3_771, 900)]
+            : [f("step-1000.safetensors", 4_976_698_672, 5), f("step-2000.safetensors", 4_976_698_672, 1), f("README.md", 812, 30)]
+        return RemoteListing(dir: dir, home: home, files: RemoteListing.sorted(files), select: dir == home ? "results.jsonl" : nil)
+    }
+
+    /// 截图用：传输列表的几种状态
+    @MainActor
+    static func addTransfers() {
+        let list = instances(orgNames[0])
+        let up = Transfer(list[0], upload: true, sources: ["/demo/datasets"])
+        up.phase = .running; up.total = 3_420_000_000; up.done = 1_280_000_000; up.speed = 46_500_000
+        let down = Transfer(list[1], upload: false, sources: ["/home/ubuntu/results.jsonl"])
+        down.phase = .confirm(["results.jsonl"])
+        let failed = Transfer(list[3], upload: true, sources: ["/demo/a", "/demo/b", "/demo/c"])
+        failed.phase = .failed("ssh: connect to host demo.invalid port 22: Connection refused")
+        for t in [up, down, failed] { Transfers.shared.add(t) }
+    }
 }
 
 // MARK: - SSH config entries (~/.config/brev-console/ssh_config, Include'd from ~/.ssh/config)
@@ -645,6 +672,324 @@ enum Launcher {
     }
 }
 
+// MARK: - File transfer（系统自带的 rsync，走 SSHEntries 写好的 ssh 别名）
+
+/// 边跑边读 stdout 的子进程（Launcher.capture 等进程结束才读，输出多了会卡住，也拿不到进度）
+final class StreamingProcess {
+    private let process = Process()
+
+    /// 连同它启动的 ssh 一起结束（Process 会让子进程自成一个进程组）
+    func terminate() {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        process.terminate()
+        if getpgid(pid) == pid { killpg(pid, SIGTERM) }
+    }
+
+    func run(_ path: String, _ args: [String], onOutput: @escaping (Data) -> Void) async -> (code: Int32, stderr: String) {
+        await withCheckedContinuation { cont in
+            let out = Pipe(), err = Pipe()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = args
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = out
+            process.standardError = err
+            let group = DispatchGroup()
+            group.enter()
+            process.terminationHandler = { _ in group.leave() }   // 不用 waitUntilExit：在别的线程上等，可能错过已经退出的进程
+            do { try process.run() } catch {
+                group.leave()
+                cont.resume(returning: (-1, error.localizedDescription))
+                return
+            }
+            let queue = DispatchQueue.global(qos: .userInitiated)
+            var errData = Data()
+            queue.async(group: group) {
+                while case let d = out.fileHandleForReading.availableData, !d.isEmpty { onOutput(d) }
+            }
+            queue.async(group: group) { errData = err.fileHandleForReading.readDataToEndOfFile() }
+            group.notify(queue: queue) { [process] in
+                cont.resume(returning: (process.terminationStatus, String(decoding: errData, as: UTF8.self)))
+            }
+        }
+    }
+}
+
+/// 解析 `rsync --progress`：每个文件一行，用 \r 反复刷新；传完的那一次带 "(xfer#"
+final class RsyncProgress {
+    private let lock = NSLock()
+    private var partialLine = Data()
+    private var finished: Int64 = 0
+    private var current: Int64 = 0
+
+    var bytes: Int64 { lock.withLock { finished + current } }
+
+    func feed(_ d: Data) {
+        lock.withLock {
+            partialLine.append(d)
+            while let i = partialLine.firstIndex(where: { $0 == 10 || $0 == 13 }) {
+                parse(String(decoding: partialLine[partialLine.startIndex..<i], as: UTF8.self))
+                partialLine.removeSubrange(partialLine.startIndex...i)
+            }
+        }
+    }
+
+    private func parse(_ line: String) {
+        guard line.first == " " else { return }   // 进度行以空格开头，其余是文件名
+        let f = line.split(separator: " ", maxSplits: 2)
+        guard f.count >= 2, f[1].hasSuffix("%"), let n = Int64(f[0]) else { return }
+        if line.contains("(xfer#") { finished += n; current = 0 } else { current = n }
+    }
+}
+
+@MainActor
+final class Transfer: ObservableObject, Identifiable {
+    enum Phase: Equatable {
+        case preparing                 // 先 dry run：算总大小、找会被覆盖的文件
+        case confirm([String])         // 这些文件已存在且内容不同，等用户决定
+        case running
+        case failed(String)
+    }
+    enum Existing { case ask, replace, skip }
+
+    let id = UUID()
+    let inst: Instance
+    let isUpload: Bool
+    let sources: [String]   // 绝对路径：上传 = 本机，下载 = 实例上
+    let destination: URL?   // 下载到哪个本机文件夹；上传固定放进实例的主目录
+    let copyLinks: Bool     // 选中的就是符号链接：传它指向的内容
+    @Published var phase = Phase.preparing
+    @Published var done: Int64 = 0
+    @Published var total: Int64 = 0
+    @Published var speed: Double = 0
+    fileprivate var existing = Existing.ask
+    fileprivate var process: StreamingProcess?
+    fileprivate var cancelled = false
+
+    init(_ inst: Instance, upload: Bool, sources: [String], destination: URL? = nil, copyLinks: Bool = false) {
+        self.inst = inst
+        isUpload = upload
+        self.sources = sources
+        self.destination = destination
+        self.copyLinks = copyLinks
+    }
+
+    /// 单个：文件名；多个：「3 个项目」
+    var what: String {
+        sources.count == 1 ? (sources[0] as NSString).lastPathComponent : tr("\(sources.count) 个项目", "\(sources.count) items")
+    }
+    /// 会占用网络/等待用户的（失败后留在列表里的不算）
+    var isActive: Bool { if case .failed = phase { return false } else { return true } }
+}
+
+@MainActor
+final class Transfers: ObservableObject {
+    static let shared = Transfers()
+    @Published private(set) var list: [Transfer] = []
+    var note: (String) -> Void = { _ in }
+    var sshOptions = ["-o", "BatchMode=yes"]
+
+    var active: [Transfer] { list.filter(\.isActive) }
+
+    func add(_ t: Transfer) {
+        list.append(t)
+        guard !isDemoMode else { return }
+        note(t.isUpload ? tr("正在上传 \(t.what) 到 \(t.inst.name)", "Uploading \(t.what) to \(t.inst.name)")
+                        : tr("正在从 \(t.inst.name) 下载 \(t.what)", "Downloading \(t.what) from \(t.inst.name)"))
+        Task { await run(t) }
+    }
+
+    func remove(_ t: Transfer) { list.removeAll { $0.id == t.id } }
+
+    func cancel(_ t: Transfer) {
+        let started = t.phase == .running
+        t.cancelled = true
+        t.process?.terminate()
+        remove(t)
+        note(started ? tr("已取消传输 \(t.what)；再传一次会从断点继续", "Cancelled \(t.what); transfer it again to resume")
+                     : tr("已取消传输 \(t.what)", "Cancelled \(t.what)"))
+    }
+
+    /// 回答「已存在」的询问
+    func resolve(_ t: Transfer, _ choice: Transfer.Existing) {
+        guard case .confirm = t.phase else { return }   // 连点两下也只传一次
+        t.existing = choice
+        t.phase = .preparing
+        Task { await run(t) }
+    }
+
+    private func run(_ t: Transfer) async {
+        let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Transferring files")  // 传输时不休眠
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        t.phase = .preparing
+        do {
+            let alias = try SSHEntries.shared.upsert(t.inst)
+            let plan = try await dryRun(t, alias)
+            if t.existing == .ask, !plan.replaced.isEmpty {
+                t.phase = .confirm(plan.replaced)
+                let n = plan.replaced.count
+                note(tr("\(t.what)：有 \(n) 个文件已存在，请选择替换还是跳过",
+                        "\(t.what): \(n == 1 ? "1 file already exists" : "\(n) files already exist"); choose Replace or Skip"))
+                return
+            }
+            t.total = plan.bytes
+            t.phase = .running
+            try await copy(t, alias)
+            remove(t)
+            let size = plan.bytes.formatted(.byteCount(style: .file).locale(L10n.locale))
+            if plan.files == 0 {
+                note(tr("\(t.what) 没有需要传输的文件（已是最新）", "\(t.what): nothing to copy, already up to date"))
+            } else if t.isUpload {
+                note(tr("已上传 \(t.what)（\(size)）到 \(t.inst.name):~/", "Uploaded \(t.what) (\(size)) to \(t.inst.name):~/"))
+            } else {
+                let dir = ((t.destination?.path ?? "") as NSString).abbreviatingWithTildeInPath
+                note(tr("已下载 \(t.what)（\(size)）到 \(dir)", "Downloaded \(t.what) (\(size)) to \(dir)"))
+            }
+        } catch {
+            guard !t.cancelled else { return }
+            t.phase = .failed(error.localizedDescription)
+            note(t.isUpload ? tr("上传 \(t.what) 失败：\(error.localizedDescription)", "Failed to upload \(t.what): \(error.localizedDescription)")
+                            : tr("下载 \(t.what) 失败：\(error.localizedDescription)", "Failed to download \(t.what): \(error.localizedDescription)"))
+        }
+    }
+
+    // MARK: rsync
+
+    /// macOS 自带的是 openrsync（协议 29），只用它支持的参数
+    private func arguments(_ t: Transfer) -> [String] {
+        var a = ["-rlpt", "-8", "--exclude=.rsync-partial",
+                 "--keep-dirlinks",                               // 目标里的「文件夹」是指向数据盘的链接时，写进去而不是换掉它
+                 t.copyLinks ? "--copy-links" : "--copy-unsafe-links",
+                 "-e", (["/usr/bin/ssh"] + sshOptions).joined(separator: " ")]
+        if t.isUpload { a.append("--exclude=.DS_Store") }
+        if t.existing == .skip { a.append("--ignore-existing") }
+        return a
+    }
+
+    private func endpoints(_ t: Transfer, _ alias: String) -> [String] {
+        if t.isUpload { return t.sources + ["\(alias):./"] }
+        return ["\(alias):" + t.sources.map(shq).joined(separator: " "), (t.destination?.path ?? "") + "/"]
+    }
+
+    private func dryRun(_ t: Transfer, _ alias: String) async throws -> (files: Int, bytes: Int64, replaced: [String]) {
+        final class Box { var data = Data() }
+        let box = Box()
+        try await rsync(t, arguments(t) + ["-n", "--out-format=%i|%l|%n"] + endpoints(t, alias)) { box.data.append($0) }
+        var files = 0, bytes: Int64 = 0, replaced: [String] = []
+        for line in String(decoding: box.data, as: UTF8.self).split(separator: "\n") {
+            // 例："<f+++++++|5|dir/new.txt"（新文件）、">f.st....|5|dir/old.txt"（会被覆盖）
+            let f = line.split(separator: "|", maxSplits: 2)
+            guard f.count == 3, f[0].hasPrefix("<f") || f[0].hasPrefix(">f"), let n = Int64(f[1]) else { continue }
+            files += 1
+            bytes += n
+            if !f[0].contains("+") { replaced.append(String(f[2])) }
+        }
+        return (files, bytes, replaced)
+    }
+
+    private func copy(_ t: Transfer, _ alias: String) async throws {
+        let progress = RsyncProgress()
+        let poll = Task { @MainActor in
+            var samples: [(at: Date, bytes: Int64)] = [(Date(), 0)]
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                let now = Date(), bytes = progress.bytes
+                samples.append((now, bytes))
+                samples.removeAll { now.timeIntervalSince($0.at) > 5 }   // 最近 5 秒的平均速度
+                if let first = samples.first, now > first.at {
+                    t.speed = Double(bytes - first.bytes) / now.timeIntervalSince(first.at)
+                }
+                if t.done != bytes { t.done = bytes; debugLog("transfer \(bytes)/\(t.total) \(Int(t.speed)) B/s") }
+            }
+        }
+        defer { poll.cancel() }
+        // partial-dir：中断时不动原来的文件，下次接着传。dry run 里不能加，否则没传完的文件会被当成「已存在」
+        try await rsync(t, arguments(t) + ["--partial-dir=.rsync-partial", "--progress"] + endpoints(t, alias)) { progress.feed($0) }
+    }
+
+    private func rsync(_ t: Transfer, _ args: [String], onOutput: @escaping (Data) -> Void) async throws {
+        if t.cancelled { throw CancellationError() }
+        let p = StreamingProcess()
+        t.process = p
+        let (code, stderr) = await p.run("/usr/bin/rsync", args, onOutput: onOutput)
+        t.process = nil
+        if t.cancelled { throw CancellationError() }
+        guard code != 0 else { return }
+        if code == 127 || stderr.contains("rsync: command not found") || stderr.contains("rsync: not found") {
+            throw APIError.other(tr("实例上没有 rsync，先在那边运行 sudo apt install rsync", "rsync isn't installed on the instance; run `sudo apt install rsync` there first"))
+        }
+        let reason = sshErrorLine(stderr) ?? "rsync exit \(code)"
+        throw APIError.other(code == 23 && t.phase == .running ? tr("部分文件没有传：\(reason)", "some files weren't copied: \(reason)") : reason)
+    }
+}
+
+/// 从 ssh / rsync 的 stderr 里挑出最有用的一行
+func sshErrorLine(_ stderr: String) -> String? {
+    let lines = stderr.split(whereSeparator: \.isNewline)   // ssh 的换行是 \r\n
+        .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    let line = lines.first { $0.hasPrefix("ssh:") || $0.contains("error:") || $0.contains("Permission denied") } ?? lines.first
+    return line?.replacingOccurrences(of: "^rsync(\\([0-9]+\\))?: (error: )?", with: "", options: .regularExpression)
+}
+
+struct RemoteFile: Identifiable, Hashable {
+    var name: String
+    var isDir: Bool
+    var isLink: Bool
+    var size: Int64
+    var modified: Date
+    var id: String { name }
+}
+
+struct RemoteListing {
+    var dir: String              // 绝对路径
+    var home: String
+    var files: [RemoteFile]      // 文件夹在前，再按名称
+    var select: String?          // 输入的是文件路径时：列出它所在的文件夹并选中它
+
+    /// 显示用：主目录写成 ~
+    var displayDir: String {
+        if dir == home { return "~" }
+        return dir.hasPrefix(home + "/") ? "~" + dir.dropFirst(home.count) : dir
+    }
+
+    /// 列出实例上的一个文件夹（GNU find；path 可以是 ~、~/x、绝对路径或相对主目录的路径）
+    @MainActor
+    static func load(_ inst: Instance, _ path: String) async throws -> RemoteListing {
+        if isDemoMode { return Demo.listing(path) }
+        let script = """
+        p=$1
+        case "$p" in ""|"~") p=$HOME;; "~/"*) p=$HOME/${p#"~/"};; /*) ;; *) p=$HOME/$p;; esac
+        f=
+        if [ ! -d "$p" ] && [ -e "$p" ]; then f=$(basename -- "$p"); p=$(dirname -- "$p"); fi
+        cd -- "$p" || exit 1
+        printf '\\036%s\\0%s\\0%s\\0' "$PWD" "$HOME" "$f"
+        exec find . -mindepth 1 -maxdepth 1 -printf '%y%Y %s %T@ %f\\0'
+        """
+        final class Box { var data = Data() }
+        let box = Box()
+        let alias = try SSHEntries.shared.upsert(inst)
+        let (code, stderr) = await StreamingProcess().run(
+            "/usr/bin/ssh", Transfers.shared.sshOptions + [alias, "sh -c \(shq(script)) sh \(shq(path))"]) { box.data.append($0) }
+        // \036 之前可能有登录脚本打印的内容
+        guard code == 0, let start = box.data.firstIndex(of: 0x1e) else {
+            throw APIError.other(sshErrorLine(stderr) ?? "ssh exit \(code)")
+        }
+        let parts = box.data[(start + 1)...].split(separator: 0, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+        guard parts.count >= 3 else { throw APIError.other("ssh: unexpected output") }
+        let files = parts[3...].compactMap { line -> RemoteFile? in
+            let f = line.split(separator: " ", maxSplits: 3)
+            guard f.count == 4, let size = Int64(f[1]), let time = Double(f[2]) else { return nil }
+            return RemoteFile(name: String(f[3]), isDir: f[0].hasSuffix("d"), isLink: f[0].hasPrefix("l"),
+                              size: size, modified: Date(timeIntervalSince1970: time))
+        }
+        return RemoteListing(dir: parts[0], home: parts[1], files: sorted(files), select: parts[2].isEmpty ? nil : parts[2])
+    }
+
+    static func sorted(_ files: [RemoteFile]) -> [RemoteFile] {
+        files.sorted { $0.isDir != $1.isDir ? $0.isDir : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
 // MARK: - Store
 
 struct OrgMeta { var orgID: String; var me: String; var myKey: String }
@@ -690,6 +1035,7 @@ final class Store: ObservableObject {
     @Published var lastRefresh: [String: Date] = [:]
     @Published var pendingAction: [String: PendingAction] = [:]
     @Published var pendingOpen: [String: LaunchKind] = [:]
+    @Published var pendingUpload: [String: [URL]] = [:]   // 「启动并上传」：等 SSH 可连后再传
     @Published var message = ""
     @Published var showNewInstance = false
     /// 正在删除的实例：id -> (org, 名称)。从列表里消失 = 删除完成
@@ -714,6 +1060,7 @@ final class Store: ObservableObject {
         } else {
             selectedOrg = cfg.orgs.first?.name
         }
+        Transfers.shared.note = { [weak self] in self?.note($0) }
         if isDemoMode {
             for org in cfg.orgs {
                 instancesByOrg[org.name] = Demo.instances(org.name)
@@ -773,9 +1120,16 @@ final class Store: ObservableObject {
         if let k = pendingOpen[inst.id] {
             return inst.isRunning ? tr("等待 SSH…", "Waiting for SSH…") : tr("\(inst.status) → 打开\(k.label)", "\(inst.status) → \(k.label)")
         }
+        if pendingUpload[inst.id] != nil {
+            return inst.isRunning ? tr("等待 SSH…", "Waiting for SSH…") : tr("\(inst.status) → 上传", "\(inst.status) → Upload")
+        }
         if inst.isRunning && inst.health == "UNHEALTHY" { return "RUNNING ⚠︎" }
         return inst.status
     }
+
+    /// 就绪后还有事要做（打开 / 上传）
+    func isWaiting(_ id: String) -> Bool { pendingOpen[id] != nil || pendingUpload[id] != nil }
+    private func clearWaiting(_ id: String) { pendingOpen[id] = nil; pendingUpload[id] = nil }
 
     func note(_ s: String) {
         // 和状态栏里「更新于」同一种时间格式
@@ -789,7 +1143,7 @@ final class Store: ObservableObject {
         let now = Date()
         for org in config.orgs {
             let list = instancesByOrg[org.name] ?? []
-            let busy = list.contains { $0.isTransitional || pendingAction[$0.id] != nil || pendingOpen[$0.id] != nil }
+            let busy = list.contains { $0.isTransitional || pendingAction[$0.id] != nil || isWaiting($0.id) }
             let interval: TimeInterval = busy ? 5 : (org.name == selectedOrg ? 20 : 120)
             if let last = lastRefresh[org.name], now.timeIntervalSince(last) < interval { continue }
             Task { await refresh(org) }
@@ -839,7 +1193,7 @@ final class Store: ObservableObject {
         for (id, d) in done {
             deleting[id] = nil
             pendingAction[id] = nil
-            pendingOpen[id] = nil
+            clearWaiting(id)
             note(tr("\(d.name) 已删除", "\(d.name) has been deleted"))
         }
         SSHEntries.shared.remove(ids: Set(done.keys))
@@ -860,27 +1214,29 @@ final class Store: ObservableObject {
                     }
                 }
             }
-            if let kind = pendingOpen[inst.id] {
+            if isWaiting(inst.id) {
                 if inst.status == "FAILURE" || inst.status == "DELETING" || inst.isStopped && pendingAction[inst.id] == nil {
-                    pendingOpen[inst.id] = nil
+                    if pendingUpload[inst.id] != nil {
+                        note(tr("\(inst.name) 没有启动，文件未上传", "\(inst.name) didn't start; nothing was uploaded"))
+                    }
+                    clearWaiting(inst.id)
                 } else if inst.isRunning && !probing.contains(inst.id) {
-                    probeThenOpen(inst, kind)
+                    probeThenOpen(inst)
                 }
             }
         }
     }
 
-    /// 实例刚变成 RUNNING 时 sshd 可能还没起来：探测成功后再打开
-    private func probeThenOpen(_ inst: Instance, _ kind: LaunchKind) {
+    /// 实例刚变成 RUNNING 时 sshd 可能还没起来：探测成功后再打开 / 上传
+    private func probeThenOpen(_ inst: Instance) {
         probing.insert(inst.id)
         Task {
             defer { probing.remove(inst.id) }
             guard let alias = try? SSHEntries.shared.upsert(inst) else { return }
             let (code, _) = await Launcher.capture("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", alias, "true"], timeout: 20)
-            if code == 0, pendingOpen[inst.id] != nil {
-                pendingOpen[inst.id] = nil
-                self.openInstance(inst, kind)
-            }
+            guard code == 0 else { return }
+            if let kind = pendingOpen.removeValue(forKey: inst.id) { openInstance(inst, kind) }
+            if let urls = pendingUpload.removeValue(forKey: inst.id) { upload(inst, urls) }
         }
     }
 
@@ -902,8 +1258,12 @@ final class Store: ObservableObject {
     ///   BREV_CONSOLE_TEST_CREATE="org|名称|机型|磁盘GiB"  首次刷新该 org 后创建
     ///   BREV_CONSOLE_TEST_DELETE="org|名称"  该实例（必须是自己的）RUNNING 后：写 SSH 条目、探测 SSH，然后删除
     ///   BREV_CONSOLE_WATCH="名称"  每次刷新把它的状态写进 BREV_CONSOLE_DEBUG_LOG
+    ///   BREV_CONSOLE_TEST_UPLOAD="org|名称|本机路径"             上传到它的主目录
+    ///   BREV_CONSOLE_TEST_DOWNLOAD="org|名称|远程路径|本机文件夹"  下载
     private var testCreateDone = false
     private var testDeleteDone = false
+    private var testUploadDone = false
+    private var testDownloadDone = false
     private func runLiveTestHooks(_ org: String, _ list: [Instance]) {
         let env = ProcessInfo.processInfo.environment
         if let w = env["BREV_CONSOLE_WATCH"] {
@@ -948,6 +1308,24 @@ final class Store: ObservableObject {
                 await delete([current])
             }
         }
+        if !testUploadDone, let p = env["BREV_CONSOLE_TEST_UPLOAD"]?.split(separator: "|").map(String.init), p.count == 3, p[0] == org,
+           let inst = list.first(where: { $0.name == p[1] }), inst.isRunning {
+            testUploadDone = true
+            upload(inst, [URL(fileURLWithPath: p[2])])
+        }
+        if !testDownloadDone, let p = env["BREV_CONSOLE_TEST_DOWNLOAD"]?.split(separator: "|").map(String.init), p.count == 4, p[0] == org,
+           let inst = list.first(where: { $0.name == p[1] }), inst.isRunning {
+            testDownloadDone = true
+            let file = p[2] as NSString
+            Task {
+                do {
+                    let l = try await RemoteListing.load(inst, file.deletingLastPathComponent)
+                    debugLog("test: listed \(l.displayDir): \(l.files.count) entries")
+                    guard let f = l.files.first(where: { $0.name == file.lastPathComponent }) else { note("test: \(p[2]) not found"); return }
+                    download(inst, ["\(l.dir)/\(f.name)"], copyLinks: f.isLink, to: URL(fileURLWithPath: p[3]))
+                } catch { note("test: listing failed: \(error.localizedDescription)") }
+            }
+        }
     }
 
     // MARK: actions
@@ -962,7 +1340,7 @@ final class Store: ObservableObject {
                 note(tr("已请求启动 \(inst.name)", "Requested start of \(inst.name)"))
             } catch {
                 note(tr("启动 \(inst.name) 失败：\(error.localizedDescription)", "Failed to start \(inst.name): \(error.localizedDescription)"))
-                pendingOpen[inst.id] = nil
+                clearWaiting(inst.id)
             }
         }
         refreshNow(list.first?.org)
@@ -975,7 +1353,7 @@ final class Store: ObservableObject {
             do {
                 try await BrevAPI(key: org.api_key).stop(inst.id)
                 pendingAction[inst.id] = PendingAction(target: "STOPPED", since: Date())
-                pendingOpen[inst.id] = nil
+                clearWaiting(inst.id)
                 note(tr("已请求停止 \(inst.name)", "Requested stop of \(inst.name)"))
             } catch {
                 note(tr("停止 \(inst.name) 失败：\(error.localizedDescription)", "Failed to stop \(inst.name): \(error.localizedDescription)"))
@@ -998,7 +1376,7 @@ final class Store: ObservableObject {
                 try await BrevAPI(key: org.api_key).delete(inst.id)
                 deleting[inst.id] = (inst.org, inst.name)
                 pendingAction[inst.id] = PendingAction(target: "DELETED", since: Date())
-                pendingOpen[inst.id] = nil
+                clearWaiting(inst.id)
                 note(tr("已请求删除 \(inst.name)", "Requested deletion of \(inst.name)"))
             } catch {
                 note(tr("删除 \(inst.name) 失败：\(error.localizedDescription)", "Failed to delete \(inst.name): \(error.localizedDescription)"))
@@ -1051,6 +1429,50 @@ final class Store: ObservableObject {
         if pendingOpen[inst.id] != nil {
             note(tr("\(inst.name) 就绪后会自动用\(kind.label)打开", "\(inst.name) will open in \(kind.label) once it's ready"))
         }
+    }
+
+    // MARK: file transfer
+
+    /// 传文件只走直连 SSH，没有 brev CLI 备用方案
+    func canTransfer(_ inst: Instance) -> Bool {
+        guard inst.canSSH, inst.access != .other || inst.keyAuthorized else {
+            note(tr("不能和 \(inst.name) 传文件：你的 SSH key 没有这个实例的权限", "Can't transfer files with \(inst.name): your SSH key isn't authorized on it"))
+            return false
+        }
+        return true
+    }
+
+    /// 上传到实例的主目录
+    func upload(_ inst: Instance, _ urls: [URL]) {
+        if isDemoMode { note(tr("演示模式：不会真的上传", "Demo mode: nothing is uploaded")); return }
+        guard canTransfer(inst), !urls.isEmpty else { return }
+        let links = urls.contains { (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false }
+        Transfers.shared.add(Transfer(inst, upload: true, sources: urls.map(\.path), copyLinks: links))
+    }
+
+    func startThenUpload(_ inst: Instance, _ urls: [URL]) async {
+        if isDemoMode { note(tr("演示模式：不会真的上传", "Demo mode: nothing is uploaded")); return }
+        pendingUpload[inst.id] = urls
+        if inst.isStopped { await start([inst]) }
+        if pendingUpload[inst.id] != nil {
+            note(tr("\(inst.name) 就绪后会自动上传", "The upload to \(inst.name) starts once it's ready"))
+        }
+    }
+
+    func download(_ inst: Instance, _ paths: [String], copyLinks: Bool, to folder: URL) {
+        if isDemoMode { note(tr("演示模式：不会真的下载", "Demo mode: nothing is downloaded")); return }
+        guard canTransfer(inst), !paths.isEmpty else { return }
+        Transfers.shared.add(Transfer(inst, upload: false, sources: paths, destination: folder, copyLinks: copyLinks))
+    }
+
+    /// 重试失败的传输（重启后地址可能变了，用最新的实例信息）
+    func retry(_ t: Transfer) {
+        guard let inst = instances(t.inst.org).first(where: { $0.id == t.inst.id }), inst.isRunning else {
+            note(tr("\(t.inst.name) 没有在运行", "\(t.inst.name) isn't running"))
+            return
+        }
+        Transfers.shared.remove(t)
+        Transfers.shared.add(Transfer(inst, upload: t.isUpload, sources: t.sources, destination: t.destination, copyLinks: t.copyLinks))
     }
 
     func openInstance(_ inst: Instance, _ kind: LaunchKind, viaCLI: Bool = false) {
@@ -1154,7 +1576,7 @@ func statusColor(_ s: String) -> Color {
 }
 
 struct ConfirmRequest: Identifiable {
-    enum Kind { case start, stop, startAndOpen(LaunchKind), removeOrg(String) }
+    enum Kind { case start, stop, startAndOpen(LaunchKind), startAndUpload([URL]), removeOrg(String) }
     let id = UUID()
     let kind: Kind
     let instances: [Instance]
@@ -1200,7 +1622,21 @@ struct LanguagePicker: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// 还在传文件时，关掉窗口不退出（点 Dock 图标可以重新打开窗口）
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { isDemoMode || Transfers.shared.active.isEmpty }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let active = Transfers.shared.active
+        if active.isEmpty || isDemoMode { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = tr("还有 \(active.count) 个文件传输没有完成", active.count == 1 ? "A file transfer is still in progress" : "\(active.count) file transfers are still in progress")
+        alert.informativeText = tr("退出会中断传输。下次再传一次会从断点继续。", "Quitting interrupts it. Transfer the same files again to resume.")
+        alert.addButton(withTitle: tr("继续传输", "Keep Transferring"))
+        alert.addButton(withTitle: tr("退出", "Quit"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        active.forEach(Transfers.shared.cancel)
+        return .terminateNow
+    }
 
     /// 调试用：BREV_CONSOLE_SNAPSHOT=/path.png 时，延迟几秒把自己的窗口存成 PNG（不需要录屏权限）
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1310,6 +1746,8 @@ struct ContentView: View {
                 Button(tr("停止", "Stop"), role: .destructive) { Task { await store.stop(req.instances) } }
             case .startAndOpen(let kind):
                 Button(tr("启动并打开", "Start & Open")) { Task { await store.startThenOpen(req.instances[0], kind) } }
+            case .startAndUpload(let urls):
+                Button(tr("启动并上传", "Start & Upload")) { Task { await store.startThenUpload(req.instances[0], urls) } }
             case .removeOrg(let name):
                 Button(tr("移除", "Remove"), role: .destructive) { store.removeOrg(name) }
             }
@@ -1325,7 +1763,7 @@ struct ContentView: View {
         switch req.kind {
         case .start: return tr("启动 \(names)？", "Start \(names)?")
         case .stop: return tr("停止 \(names)？", "Stop \(names)?")
-        case .startAndOpen: return tr("\(names) 没有在运行", "\(names) isn't running")
+        case .startAndOpen, .startAndUpload: return tr("\(names) 没有在运行", "\(names) isn't running")
         case .removeOrg(let n): return tr("移除 org「\(n)」？", "Remove org “\(n)”?")
         }
     }
@@ -1333,7 +1771,7 @@ struct ContentView: View {
     private func alertMessage(_ req: ConfirmRequest) -> String {
         var lines: [String] = []
         switch req.kind {
-        case .start, .startAndOpen:
+        case .start, .startAndOpen, .startAndUpload:
             for i in req.instances {
                 let hw = i.gpu == "—" ? i.instanceType : i.gpu
                 let price = i.price.map { String(format: tr(" · $%.2f/小时", " · $%.2f/hr"), $0) } ?? ""
@@ -1343,9 +1781,16 @@ struct ContentView: View {
                 lines.append(tr("启动后（SSH 可连上时）会自动用\(k.label)打开。",
                                 "Once it's up (SSH reachable) it will open in \(k.label)."))
             }
+            if case .startAndUpload(let urls) = req.kind {
+                let what = urls.count == 1 ? urls[0].lastPathComponent : tr("\(urls.count) 个项目", "\(urls.count) items")
+                lines.append(tr("启动后（SSH 可连上时）会自动上传 \(what)。", "Once it's up (SSH reachable), \(what) will be uploaded."))
+            }
         case .stop:
             lines.append(tr("磁盘会保留，但运行中的进程和内存状态会丢失。",
                             "The disk is kept, but running processes and in-memory state will be lost."))
+            if Transfers.shared.active.contains(where: { t in req.instances.contains { $0.id == t.inst.id } }) {
+                lines.append(tr("⚠️ 正在传输的文件会中断。", "⚠️ File transfers in progress will be interrupted."))
+            }
         case .removeOrg:
             lines.append(tr("只是从本应用中删除这个 API key，不影响 Brev 上的任何东西。",
                             "This only removes the API key from this app; nothing on Brev changes."))
@@ -1430,6 +1875,7 @@ struct InstancesView: View {
     @State private var search = ""
     @State private var sortOrder = [KeyPathComparator(\Instance.statusRank), KeyPathComparator(\Instance.name)]
     @State private var deleteRequest: DeleteRequest?
+    @State private var downloadFrom: Instance?
 
     private func askDelete(_ list: [Instance]) {
         let deletable = list.filter { store.pendingAction[$0.id]?.target != "DELETED" && $0.canDelete }
@@ -1463,6 +1909,7 @@ struct InstancesView: View {
                 .background(.orange.opacity(0.15))
             }
             table
+            TransferList()
             Divider()
             statusBar
         }
@@ -1471,6 +1918,7 @@ struct InstancesView: View {
         .toolbar { toolbar }
         .sheet(isPresented: $store.showNewInstance) { NewInstanceSheet(org: org).environmentObject(store) }
         .sheet(item: $deleteRequest) { DeleteSheet(request: $0).environmentObject(store) }
+        .sheet(item: $downloadFrom) { DownloadSheet(inst: $0).environmentObject(store) }
         .onAppear {
             if isDemoMode, selection.isEmpty, let i = rows.first(where: { $0.name == "eval-harness" }) { selection = [i.id] }
             switch ProcessInfo.processInfo.environment["BREV_CONSOLE_TEST_SORT"] {
@@ -1487,24 +1935,26 @@ struct InstancesView: View {
                     if let i = (n == "*" ? rows.first : all.first(where: { $0.name == n })) { selection = [i.id]; debugLog("selected \(i.name)") }
                 }
             }
-            // 截图用：BREV_CONSOLE_DEMO_SHEET=new|delete
+            // 截图用：BREV_CONSOLE_DEMO_SHEET=new|delete|download|transfers
             switch ProcessInfo.processInfo.environment["BREV_CONSOLE_DEMO_SHEET"] {
             case "new"?: DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { store.showNewInstance = true }
             case "delete"?:
                 if let i = rows.first(where: { $0.name == "notebook-dev" }) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { askDelete([i]) }
                 }
+            case "download"? where isDemoMode: DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { downloadFrom = selected.first }
+            case "transfers"? where isDemoMode: Demo.addTransfers()
             default: break
             }
         }
     }
 
     private var table: some View {
-        Table(rows, selection: $selection, sortOrder: $sortOrder) {
+        Table(of: Instance.self, selection: $selection, sortOrder: $sortOrder) {
             TableColumn(tr("状态", "Status"), value: \.statusRank) { inst in
                 let s = store.displayStatus(inst)
                 HStack(spacing: 6) {
-                    Circle().fill(statusColor(store.pendingAction[inst.id] != nil || store.pendingOpen[inst.id] != nil ? "PENDING" : inst.status))
+                    Circle().fill(statusColor(store.pendingAction[inst.id] != nil || store.isWaiting(inst.id) ? "PENDING" : inst.status))
                         .frame(width: 8, height: 8)
                     Text(s).font(.callout)
                 }
@@ -1539,6 +1989,10 @@ struct InstancesView: View {
                 Text(inst.id).font(.callout.monospaced()).foregroundStyle(.secondary)
             }
             .width(min: 70, ideal: 90)
+        } rows: {
+            ForEach(rows) { inst in
+                TableRow(inst).dropDestination(for: URL.self) { upload(inst, $0) }   // 从 Finder 拖到这一行 = 上传
+            }
         }
         .contextMenu(forSelectionType: Instance.ID.self) { ids in
             menuItems(all.filter { ids.contains($0.id) })
@@ -1577,6 +2031,9 @@ struct InstancesView: View {
             Button(tr("用 VS Code 打开", "Open in VS Code")) { launch(inst, .vscode) }
             Button(tr("用终端 SSH 打开", "Open in Terminal (SSH)")) { launch(inst, .terminal) }
             Divider()
+            Button(tr("上传文件…", "Upload Files…")) { pickUpload(inst) }.disabled(!canUpload(inst))
+            Button(tr("下载文件…", "Download Files…")) { askDownload(inst) }.disabled(!inst.isRunning)
+            Divider()
             Button(tr("复制 SSH 命令", "Copy SSH Command")) { store.copySSHCommand(inst) }
             Button(tr("复制实例 ID", "Copy Instance ID")) { store.copy(inst.id) }
             Divider()
@@ -1612,6 +2069,40 @@ struct InstancesView: View {
         } else {
             store.note(tr("\(inst.name) 当前状态 \(inst.status)，无法打开", "\(inst.name) is \(inst.status); can't open it"))
         }
+    }
+
+    private func canUpload(_ inst: Instance) -> Bool {
+        inst.isRunning || inst.isStopped || inst.isTransitional && !["STOPPING", "DELETING"].contains(inst.status)
+    }
+
+    private func upload(_ inst: Instance, _ dropped: [URL]) {
+        let urls = dropped.filter(\.isFileURL)
+        guard !urls.isEmpty else { return }
+        if inst.isRunning {
+            store.upload(inst, urls)
+        } else if !canUpload(inst) {
+            store.note(tr("\(inst.name) 当前状态 \(inst.status)，无法上传", "\(inst.name) is \(inst.status); can't upload to it"))
+        } else if inst.isStopped {
+            confirm = ConfirmRequest(kind: .startAndUpload(urls), instances: [inst])
+        } else {
+            Task { await store.startThenUpload(inst, urls) }
+        }
+    }
+
+    private func pickUpload(_ inst: Instance) {
+        Task {
+            upload(inst, await pickFiles {
+                $0.canChooseFiles = true
+                $0.canChooseDirectories = true
+                $0.allowsMultipleSelection = true
+                $0.prompt = tr("上传", "Upload")
+                $0.message = tr("选择要上传到 \(inst.name) 主目录（~/）的文件或文件夹", "Choose files or folders to upload to the home folder (~/) of \(inst.name)")
+            })
+        }
+    }
+
+    private func askDownload(_ inst: Instance) {
+        if store.canTransfer(inst) { downloadFrom = inst }
     }
 
     @ToolbarContentBuilder
@@ -1661,6 +2152,17 @@ struct InstancesView: View {
             }
             .disabled(selected.count != 1)
             .help(tr("用 VS Code Remote-SSH 打开（双击行也可以）", "Open with VS Code Remote-SSH (or double-click a row)"))
+
+            Menu {
+                if let i = selected.first {
+                    Button(tr("上传文件…", "Upload Files…")) { pickUpload(i) }.disabled(!canUpload(i))
+                    Button(tr("下载文件…", "Download Files…")) { askDownload(i) }.disabled(!i.isRunning)
+                }
+            } label: {
+                Label(tr("传文件", "Transfer Files"), systemImage: "arrow.up.arrow.down")
+            }
+            .disabled(selected.count != 1)
+            .help(tr("上传 / 下载文件（也可以把文件从 Finder 拖到某一行）", "Upload or download files (or drag files from Finder onto a row)"))
 
             Button { store.refreshNow(org) } label: {
                 Label(tr("刷新", "Refresh"), systemImage: "arrow.clockwise")
@@ -2061,5 +2563,228 @@ struct DeleteSheet: View {
         }
         .padding(20)
         .frame(width: 500)
+    }
+}
+
+// MARK: - File transfer UI
+
+/// 选文件/文件夹的面板，挂在当前窗口上
+@MainActor
+func pickFiles(_ configure: (NSOpenPanel) -> Void) async -> [URL] {
+    let panel = NSOpenPanel()
+    configure(panel)
+    let answer: NSApplication.ModalResponse
+    if let win = NSApp.keyWindow ?? NSApp.mainWindow { answer = await panel.beginSheetModal(for: win) } else { answer = panel.runModal() }
+    return answer == .OK ? panel.urls : []
+}
+
+/// 状态栏上方的传输列表（所有 org 的都显示）。单独观察 Transfers，进度变化不会重绘表格
+struct TransferList: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject private var transfers = Transfers.shared
+
+    var body: some View {
+        ForEach(transfers.list) { t in
+            Divider()
+            TransferRow(t: t, retry: { store.retry(t) })
+        }
+    }
+}
+
+struct TransferRow: View {
+    @ObservedObject var t: Transfer
+    let retry: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).foregroundStyle(color)
+            Text(t.isUpload ? "\(t.what) → \(t.inst.name)" : "\(t.inst.name) → \(t.what)")
+                .lineLimit(1).truncationMode(.middle).layoutPriority(1)
+            switch t.phase {
+            case .preparing:
+                ProgressView().controlSize(.small)
+                Text(tr("准备中…", "Preparing…")).foregroundStyle(.secondary)
+                Spacer()
+            case .confirm(let names):
+                Text(names.count == 1 ? tr("\(names[0]) 已存在，且内容不同", "\(names[0]) already exists and differs")
+                                      : tr("\(names.count) 个文件已存在，且内容不同", "\(names.count) files already exist and differ"))
+                    .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    .help(names.prefix(30).joined(separator: "\n") + (names.count > 30 ? "\n…" : ""))
+                Spacer()
+                Button(tr("替换", "Replace")) { Transfers.shared.resolve(t, .replace) }
+                Button(tr("跳过", "Skip")) { Transfers.shared.resolve(t, .skip) }
+            case .running:
+                ProgressView(value: t.total > 0 ? min(1, Double(t.done) / Double(t.total)) : 0).frame(minWidth: 80)
+                Text(detail).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).fixedSize()
+            case .failed(let error):
+                Text(error).lineLimit(1).truncationMode(.middle).foregroundStyle(.red).help(error)
+                Spacer()
+                Button(tr("重试", "Retry"), action: retry)
+            }
+            Button { t.isActive ? Transfers.shared.cancel(t) : Transfers.shared.remove(t) } label: {
+                Image(systemName: "xmark.circle.fill")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(t.isActive ? tr("取消传输", "Cancel Transfer") : tr("关闭", "Dismiss"))
+            .help(t.isActive ? tr("取消传输", "Cancel transfer") : tr("关闭", "Dismiss"))
+        }
+        .font(.callout)
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+    }
+
+    private var icon: String {
+        switch t.phase {
+        case .failed: return "exclamationmark.triangle.fill"
+        case .confirm: return "questionmark.circle.fill"
+        default: return t.isUpload ? "arrow.up.circle.fill" : "arrow.down.circle.fill"
+        }
+    }
+    private var color: Color {
+        switch t.phase {
+        case .failed: return .red
+        case .confirm: return .orange
+        default: return .accentColor
+        }
+    }
+    /// "1.2 GB / 3.4 GB · 45 MB/s · 0:48"
+    private var detail: String {
+        let style = ByteCountFormatStyle(style: .file, locale: L10n.locale)
+        var s = "\(t.done.formatted(style)) / \(t.total.formatted(style))"
+        if t.speed > 0 {
+            let left = Double(max(0, t.total - t.done)) / t.speed
+            s += " · \(Int64(t.speed).formatted(style))/s · "
+            s += Duration.seconds(left).formatted(.time(pattern: left >= 3600 ? .hourMinuteSecond : .minuteSecond))
+        }
+        return s
+    }
+}
+
+/// 浏览实例上的文件夹，选要下载的文件/文件夹
+struct DownloadSheet: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    let inst: Instance
+    @State private var path = "~"
+    @State private var listing: RemoteListing?
+    @State private var selection = Set<String>()
+    @State private var showHidden = false
+    @State private var loading = false
+    @State private var error = ""
+    @State private var loads = 0   // 每次加载 +1：丢弃过期的结果，也用来重建表格
+
+    private var files: [RemoteFile] {
+        (listing?.files ?? []).filter { showHidden || !$0.name.hasPrefix(".") || selection.contains($0.name) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(tr("从 \(inst.name) 下载", "Download from \(inst.name)")).font(.headline)
+            HStack {
+                Button { goUp() } label: { Image(systemName: "chevron.up") }
+                    .disabled(loading || listing == nil || listing?.dir == "/")
+                    .help(tr("上一级文件夹", "Enclosing folder"))
+                    .accessibilityLabel(tr("上一级文件夹", "Enclosing folder"))
+                TextField(tr("实例上的路径", "Path on the instance"), text: $path)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+                    .onSubmit { load(path) }
+                Toggle(tr("显示隐藏文件", "Show hidden"), isOn: $showHidden)
+            }
+            table
+            if !error.isEmpty {
+                Text(error).font(.callout).foregroundStyle(.red).lineLimit(2)
+            } else {
+                Text(tr("双击文件夹进入；按住 ⌘ 或 ⇧ 可多选。", "Double-click a folder to open it. Hold ⌘ or ⇧ to select several items."))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button(tr("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(selection.count > 1 ? tr("下载 \(selection.count) 项…", "Download \(selection.count) Items…") : tr("下载…", "Download…")) {
+                    Task { await download() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(loading || selection.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 620, height: 480)
+        .onAppear { load("~") }
+    }
+
+    private var table: some View {
+        Table(files, selection: $selection) {
+            TableColumn(tr("名称", "Name")) { f in
+                Label { Text(f.name).lineLimit(1).truncationMode(.middle) } icon: {
+                    Image(systemName: f.isDir ? "folder.fill" : "doc").foregroundStyle(f.isDir ? Color.accentColor : .secondary)
+                }
+            }
+            .width(min: 160, ideal: 270)
+            TableColumn(tr("大小", "Size")) { f in
+                Text(f.isDir || f.isLink ? "—" : f.size.formatted(.byteCount(style: .file).locale(L10n.locale))).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .width(min: 60, ideal: 75)
+            TableColumn(tr("修改时间", "Modified")) { f in
+                Text(f.modified.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale))).foregroundStyle(.secondary)
+            }
+            .width(min: 120, ideal: 185)
+        }
+        .contextMenu(forSelectionType: String.self) { _ in } primaryAction: { ids in
+            if let f = files.first(where: { ids.contains($0.name) }), f.isDir, let d = listing?.dir { load(join(d, f.name)) }
+        }
+        .id("\(loads)|\(showHidden)")   // 同实例表格：整张重建，避免增量插入行时崩溃
+        .overlay {
+            if loading {
+                ProgressView(tr("加载中…", "Loading…"))
+            } else if listing != nil, files.isEmpty {
+                Text(tr("空文件夹", "Empty folder")).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func join(_ dir: String, _ name: String) -> String { dir.hasSuffix("/") ? dir + name : "\(dir)/\(name)" }
+
+    private func goUp() {
+        guard let d = listing?.dir as NSString? else { return }
+        load(d.deletingLastPathComponent, select: d.lastPathComponent)   // 选中刚才所在的文件夹，方便整个下载
+    }
+
+    private func load(_ p: String, select: String? = nil) {
+        loads += 1
+        let request = loads
+        loading = true
+        error = ""
+        Task {
+            do {
+                let l = try await RemoteListing.load(inst, p.trimmingCharacters(in: .whitespaces))
+                guard request == loads else { return }
+                listing = l
+                path = l.displayDir
+                selection = Set([select ?? l.select].compactMap { $0 })
+                loads += 1
+            } catch {
+                guard request == loads else { return }
+                self.error = error.localizedDescription
+            }
+            loading = false
+        }
+    }
+
+    private func download() async {
+        guard let dir = listing?.dir else { return }
+        let picked = files.filter { selection.contains($0.name) }
+        let dest = await pickFiles {
+            $0.canChooseFiles = false
+            $0.canChooseDirectories = true
+            $0.canCreateDirectories = true
+            $0.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            $0.prompt = tr("下载到这里", "Download Here")
+            $0.message = tr("选择保存到哪个文件夹", "Choose a folder to save to")
+        }
+        guard let folder = dest.first else { return }
+        dismiss()
+        store.download(inst, picked.map { join(dir, $0.name) }, copyLinks: picked.contains(where: \.isLink), to: folder)
     }
 }
