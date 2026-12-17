@@ -6,3 +6,9 @@ config.json
 ssh_config
 ssh_entries.json
 *.command
+
+# iOS: downloaded sources and the built SSH library (rebuild with ios/scripts/build-cssh.sh)
+ios/vendor-src/
+ios/CSSH/CSSH.xcframework/
+xcuserdata/
+*.xcuserstate

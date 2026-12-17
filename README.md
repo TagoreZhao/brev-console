@@ -31,6 +31,7 @@ The UI is available in English and Chinese. Switch with the 🌐 button at the b
 - **Download files**: **Download Files…** browses the instance's folders. Select one or more files or folders, or type a path, then choose where to save them.
 - **Transfer progress**: each transfer shows its progress, speed and time left above the status bar, with a ✕ to cancel. If files with different contents already exist at the destination, it asks whether to **Replace** or **Skip** them before copying anything. Transferring the same files again after a cancel or a dropped connection resumes where it stopped.
 - **Auto-refresh**: every 20 s for the current org, and every 5 s while something is deploying, starting, stopping or being deleted.
+- **iPhone / iPad app** (in progress): orgs, instances, start/stop and a built-in SSH terminal. See [ios/README.md](ios/README.md).
 - **Fallback**: *Open via brev CLI* runs `brev shell/open` with that org's key, without changing the CLI's active org.
 
 <img alt="New Instance sheet: machine types with GPU, VRAM, vCPU, RAM, disk, provider and price; disk size and open-when-ready options; Create button showing $/hr" src="docs/new-instance.png" width="760">
@@ -88,5 +89,6 @@ On first launch, click **Add Org** and paste an org's Brev API key.
 - **下载文件**：「下载文件…」可以浏览实例上的文件夹，选一个或多个文件/文件夹（也可以直接输入路径），再选保存位置。
 - **传输进度**：状态栏上方显示每个传输的进度、速度和剩余时间，点 ✕ 取消。目标位置已有同名但内容不同的文件时，会先问「替换」还是「跳过」。取消或断线后，再传一次同样的文件会从断点继续。没传完的文件放在目标位置的隐藏文件夹 `.rsync-partial` 里。用的是 macOS 自带的 rsync，实例上也要有 rsync（没有就运行 `sudo apt install rsync`）。
 - **原理**：直接调用 Brev REST API（每个 org 用自己的 key），不需要 `brev set`。打开实例时写入 `~/.config/brev-console/ssh_config`，并在 `~/.ssh/config` 顶部 `Include` 它（修改前会备份）。
+- **iPhone / iPad 版**（开发中）：看实例、启动/停止、内置 SSH 终端。见 [ios/README.md](ios/README.md)。
 - **API key** 保存在 `~/.config/brev-console/config.json`（权限 600），不在仓库里。
 - **排错**：点 VS Code 只是切到一个旧窗口时，在那个窗口里执行 `Developer: Reload Window`。ssh 卡住且 `ssh-add -l` 也卡住时，运行 `killall ssh-agent`。
