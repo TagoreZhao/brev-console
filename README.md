@@ -1,6 +1,8 @@
 # Brev Console
 
-A small native macOS app for [Brev](https://brev.nvidia.com) GPU instances. It switches between orgs, creates, starts, stops and deletes instances, copies files to and from them, and opens any instance in **Terminal (SSH)** or **VS Code Remote-SSH** with one click.
+A small desktop app for [Brev](https://brev.nvidia.com) GPU instances. It switches between orgs, creates, starts, stops and deletes instances, copies files to and from them, and opens any instance in **Terminal (SSH)** or **VS Code Remote-SSH** with one click.
+
+The original desktop client is native macOS. On **Windows with Ubuntu/WSL2**, run the [GTK desktop client](wsl/README.md) with `./run-wsl.sh`.
 
 The UI is available in English and Chinese. Switch with the 🌐 button at the bottom of the sidebar or **View → Language**.
 
@@ -38,7 +40,16 @@ The UI is available in English and Chinese. Switch with the 🌐 button at the b
 
 ## Install
 
-Requirements: macOS 14+, Apple Silicon, and the Xcode Command Line Tools (`xcode-select --install`). The [brev CLI](https://docs.nvidia.com/brev/) is optional and only used for the fallback.
+**Windows (WSL2 + WSLg):** From an Ubuntu terminal in this checkout:
+
+```bash
+BREV_CONSOLE_DEMO=1 ./run-wsl.sh   # try the desktop window without credentials
+./run-wsl.sh                       # Add Org → paste the org’s Brev API key
+```
+
+See [WSL setup, dependencies and editor integration](wsl/README.md). The two launchers are independent; do not run `build.sh` on Windows.
+
+**macOS requirements:** macOS 14+, Apple Silicon, and the Xcode Command Line Tools (`xcode-select --install`). The [brev CLI](https://docs.nvidia.com/brev/) is optional and only used for the fallback.
 
 ```bash
 git clone https://github.com/<you>/brev-console.git
@@ -78,7 +89,8 @@ On first launch, click **Add Org** and paste an org's Brev API key.
 
 一个原生 macOS 小应用，用来管理 Brev 实例：切换 org、启动/停止实例、上传/下载文件、一键用终端（SSH）或 VS Code 打开。界面支持中文和英文（侧边栏底部 🌐 或菜单「显示 → 语言」切换）。
 
-- **安装**：需要 macOS 14+ 和 Xcode Command Line Tools。`./build.sh` 会构建并安装到 `~/Applications/Brev Console.app`，首次打开点「添加 Org」粘贴该 org 的 API key（`bak-…`）。
+- **Windows / WSL2**：在带 WSLg 的 Ubuntu 终端中运行 `./run-wsl.sh`，点击「添加 Org」粘贴 Brev API key。使用 `BREV_CONSOLE_DEMO=1 ./run-wsl.sh` 可离线试用。[WSL 说明](wsl/README.md)。
+- **macOS 安装**：需要 macOS 14+ 和 Xcode Command Line Tools。`./build.sh` 会构建并安装到 `~/Applications/Brev Console.app`，首次打开点「添加 Org」粘贴该 org 的 API key（`bak-…`）。
 - **切换 org**：左侧边栏点选；右键可「设为 brev CLI 当前 org」/「移除」。
 - **我的 / 全部**：「我的」= 自己创建的 + 共享给我的。
 - **新建实例**：工具栏 **+** 或 ⌘N。列出这个 org 能开的所有机型，可按 GPU/CPU、GPU 型号筛选和搜索，按价格排序；可设磁盘大小，以及就绪后自动用 VS Code / 终端打开。创建按钮上显示总价（$/小时）；不能停止的机型会标 ⚠️（删除前一直计费）。

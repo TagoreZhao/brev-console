@@ -12,3 +12,6 @@ ios/vendor-src/
 ios/CSSH/CSSH.xcframework/
 xcuserdata/
 *.xcuserstate
+
+# WSL Python client
+__pycache__/
